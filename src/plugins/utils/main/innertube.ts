@@ -1,5 +1,14 @@
-import { Mutex } from 'async-mutex';
-import { BG, type BgConfig } from 'bgutils-js';
+import { runInContext } from 'node:vm';
+
+import {
+  base64ToU8,
+  BG,
+  buildURL,
+  getHeaders,
+  u8ToBase64,
+  type BgConfig,
+  type WebPoSignalOutput,
+} from 'bgutils-js';
 import { Innertube, Platform, UniversalCache, type Types } from 'youtubei.js';
 
 import { getNetFetchAsFetch } from './fetch';
@@ -26,9 +35,6 @@ const evalShim = (
   return new Function(code)();
 };
 
-/** BotGuard runs on globalThis.window / document, one setup at a time */
-const globalsMutex = new Mutex();
-
 export const getCookieFromWindow = async (win: BrowserWindow) => {
   return (
     await win.webContents.session.cookies.get({
@@ -43,6 +49,71 @@ export const getCookieFromWindow = async (win: BrowserWindow) => {
  * Creates an Innertube client using the window's cookies, with a PO token
  * generated through BotGuard when possible (needed to fetch streams).
  */
+const TOKEN_ATTEMPTS = 10;
+
+type Minter = (identifier: string) => Promise<string>;
+
+/** BotGuard runs in happy-dom's own VM context, which it needs to mint too */
+const createMinter = async (
+  identifier: string,
+  requestKey: string,
+): Promise<Minter> => {
+  const window = new (await import('happy-dom')).Window();
+  try {
+    const bgConfig: BgConfig = {
+      fetch: getNetFetchAsFetch(),
+      globalObj: window,
+      identifier,
+      requestKey,
+    };
+    const challenge = await BG.Challenge.create(bgConfig);
+    const interpreterJavascript =
+      challenge?.interpreterJavascript
+        .privateDoNotAccessOrElseSafeScriptWrappedValue;
+    if (!challenge || !interpreterJavascript) {
+      throw new Error('Could not get the BotGuard challenge');
+    }
+    runInContext(interpreterJavascript, window);
+
+    const botguard = await BG.BotGuardClient.create({
+      program: challenge.program,
+      globalName: challenge.globalName,
+      globalObj: window,
+    });
+    // BotGuard only fills arrays of its own realm
+    const webPoSignalOutput = runInContext('[]', window) as WebPoSignalOutput;
+    const botguardResponse = await botguard.snapshot({ webPoSignalOutput });
+    const response = await bgConfig.fetch(buildURL('GenerateIT', false), {
+      method: 'POST',
+      headers: getHeaders(),
+      body: JSON.stringify([requestKey, botguardResponse]),
+    });
+    const [integrityToken] = (await response.json()) as [string];
+    // WebPoMinter refuses functions of another realm, so without it
+    const mint = await webPoSignalOutput[0]?.(base64ToU8(integrityToken));
+    if (typeof mint !== 'function') {
+      throw new Error('Could not create the PO token minter');
+    }
+    return async (binding) => {
+      const token = await mint(new TextEncoder().encode(binding));
+      if (!token) throw new Error('Could not mint a PO token');
+      return u8ToBase64(new Uint8Array(token), true);
+    };
+  } catch (error) {
+    await window.happyDOM.close();
+    throw error;
+  }
+};
+
+const minters = new WeakMap<Innertube, Minter>();
+
+/**
+ * A PO token bound to a video: streams of the music client answer 403 past
+ * the start (or altogether) without one
+ */
+export const mintPoToken = (yt: Innertube, videoId: string) =>
+  minters.get(yt)?.(videoId);
+
 export const createInnertube = async (win: BrowserWindow) => {
   Platform.shim.eval = evalShim;
 
@@ -57,61 +128,20 @@ export const createInnertube = async (win: BrowserWindow) => {
   const visitorData = yt.session.context.client.visitorData;
 
   if (visitorData) {
-    await globalsMutex.runExclusive(async () => {
-      const cleanUp = (context: Partial<typeof globalThis>) => {
-        delete context.window;
-        delete context.document;
-      };
-
+    // BotGuard fails at random under happy-dom, half the time or more, but
+    // an attempt only takes a fraction of a second
+    for (let attempt = 1; attempt <= TOKEN_ATTEMPTS; attempt++) {
       try {
-        const [width, height] = win.getSize();
-        // emulate jsdom using linkedom
-        const window = new (await import('happy-dom')).Window({
-          width,
-          height,
-          console,
-        });
-        const document = window.document;
-
-        Object.assign(globalThis, {
-          window,
-          document,
-        });
-
-        const bgConfig: BgConfig = {
-          fetch: getNetFetchAsFetch(),
-          globalObj: globalThis,
-          identifier: visitorData,
-          requestKey,
-        };
-
-        const bgChallenge = await BG.Challenge.create(bgConfig);
-        const interpreterJavascript =
-          bgChallenge?.interpreterJavascript
-            .privateDoNotAccessOrElseSafeScriptWrappedValue;
-
-        if (interpreterJavascript) {
-          // This is a workaround to run the interpreterJavascript code
-          // Maybe there is a better way to do this (e.g. https://github.com/Siubaak/sval ?)
-          // oxlint-disable-next-line typescript/no-implied-eval,typescript/no-unsafe-call
-          new Function(interpreterJavascript)();
-
-          const poTokenResult = await BG.PoToken.generate({
-            program: bgChallenge.program,
-            globalName: bgChallenge.globalName,
-            bgConfig,
-          }).finally(() => {
-            cleanUp(globalThis);
-          });
-
-          yt.session.po_token = poTokenResult.poToken;
-        } else {
-          cleanUp(globalThis);
+        const minter = await createMinter(visitorData, requestKey);
+        yt.session.po_token = await minter(visitorData);
+        minters.set(yt, minter);
+        break;
+      } catch (error) {
+        if (attempt === TOKEN_ATTEMPTS) {
+          console.warn('Could not create a PO token', error);
         }
-      } catch {
-        cleanUp(globalThis);
       }
-    });
+    }
   }
 
   return yt;

@@ -463,9 +463,10 @@
           "late": "next song changed late"
         },
         "low-quality": "Only a lower quality stream ({{quality}}) was available for mixing, so the transition may sound duller than normal playback",
+        "chosen": "Coming up: {{title}}",
         "mixing": "AutoMixing",
         "off": "AutoMix off",
-        "on": "AutoMix",
+        "on": "AutoMix on",
         "mix-now": {
           "armed": "Mixing soon",
           "busy": "Getting ready…",

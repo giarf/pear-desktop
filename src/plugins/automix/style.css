@@ -890,3 +890,15 @@ ytmusic-player-bar.automix-mixing {
   z-index: 2;
   opacity: 0.9;
 }
+
+.automix-label-chosen {
+  max-width: 180px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.automix-pill[aria-pressed='true'][data-phase] {
+  border-color: rgba(var(--automix-accent), 0.7);
+  background-color: rgba(var(--automix-accent), 0.22);
+}

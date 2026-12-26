@@ -375,6 +375,14 @@
         }
       }
     },
+    "automix": {
+      "ui": {
+        "chosen": "Viene: {{title}}",
+        "mixing": "Mezclando",
+        "off": "AutoMix desactivado",
+        "on": "AutoMix activado"
+      }
+    },
     "blur-nav-bar": {
       "description": "Hace que la barra de navegación se vea transparente y borrosa",
       "name": "Desenfocar barra de navegación"

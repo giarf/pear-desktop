@@ -50,4 +50,6 @@ export interface FetchedAudio {
   quality: string;
   /** Noticeably worse than what the player streams */
   lowQuality: boolean;
+  /** Only the song's start: it's too long to download. Its length, in seconds */
+  partOf?: number;
 }

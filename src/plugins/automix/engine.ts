@@ -4,7 +4,8 @@ import { emptySection, type TrackAnalysis } from './analysis';
 import { alignApple, withApple } from './apple-analysis';
 import {
   decodeAndAnalyze,
-  decodeWindow,
+  decodeSong,
+  windowOf,
   HEAD_SECONDS,
   LOUDNESS_HOP,
   type AnalyzedTrack,
@@ -38,6 +39,9 @@ import {
   summarize,
   type TrackSummary,
 } from './reorder';
+import { ChangeGate } from './gate';
+import { decodeBuffered } from './shadow';
+import { ManualSkip, SKIP_OUT_SECONDS } from './skip';
 import { locateCapture } from './sync';
 
 import type { AutoMixPluginConfig } from './config';
@@ -94,6 +98,8 @@ export interface AutoMixStatus {
    * from the player and it's planned again
    */
   seekBy?: number;
+  /** The song the user picked, while the transition into it gets ready */
+  chosen?: string;
   /** Length of the playing song (player seconds), to place seekBy */
   songLength?: number;
 }
@@ -301,8 +307,25 @@ interface RateStep {
   rate: number;
 }
 
+/** A song change of the user's, held back until a transition is ready */
+interface Change {
+  /** Null: the playing song from its start */
+  videoId: string | null;
+  run: () => void;
+  /** performance.now() when it was asked for */
+  since: number;
+  /** Came while another transition was playing, which finishes first */
+  duringMix: boolean;
+  /** Just fade: there's no planning a transition for it */
+  simple: boolean;
+  /** Songs whose download was tried again for it */
+  retried: Set<string>;
+}
+
 interface ActiveMix {
   plan: TransitionPlan;
+  /** The held song change this transition is for */
+  change: Change | null;
   fromId: string;
   toId: string;
   fromTitle: string;
@@ -373,26 +396,30 @@ interface ActiveMix {
   timers: number[];
 }
 
-/** Player controls that seek or change the song; touching one cancels a mix */
-const SEEK_AND_SKIP_CONTROLS = [
+/** Touching it during a mix cancels the mix */
+const SEEK_CONTROL = [
   'ytmusic-player-bar #progress-bar',
-  'ytmusic-player-bar .next-button',
-  'ytmusic-player-bar .previous-button',
-  'ytmusic-player-queue-item',
-  'ytmusic-play-button-renderer',
+  'ytmusic-miniplayer .ytMusicMiniPlayerProgressBarWrapper',
 ].join(', ');
-
-/** The player's seek / next / previous keyboard shortcuts */
-const SEEK_AND_SKIP_KEYS = new Set([
+/** The player's seek keyboard shortcuts */
+const SEEK_KEYS = new Set([
   'ArrowLeft',
   'ArrowRight',
   'j',
   'l',
   'J',
   'L',
-  'N',
-  'P',
 ]);
+/** Longest a picked song waits for its transition, before a plain fade */
+const CHANGE_TIMEOUT_MS = 20_000;
+/** Same, when another transition had to finish first */
+const CHANGE_AFTER_MIX_TIMEOUT_MS = 30_000;
+/** How long a plain fade waits for the player's copy to be lined up */
+const FADE_READY_MS = 2000;
+/** Less than this left of a song: no time to plan a transition out of it */
+const CHANGE_ROOM_SECONDS = 20;
+/** Less than this left: not even for a fade */
+const FADE_ROOM_SECONDS = 3;
 
 const IDLE_TICK_MS = 250;
 const FAST_TICK_MS = 20;
@@ -464,6 +491,8 @@ const FILTER_IN_HZ = 500;
 const LATE_PLAN_SECONDS = 25;
 /** How much of the playing song a mix-now decodes from where it is */
 const MIX_NOW_SECONDS = 60;
+/** ...and the least there has to be of it */
+const WINDOW_MIN_SECONDS = 22;
 /** Seconds a mix-now needs at least to set its transition up */
 const MIX_NOW_LEAD = 6.5;
 /** How far before the last moment to take over the seek marker sits */
@@ -778,6 +807,19 @@ export class AutoMixEngine {
   private planKey = '';
   private mix: ActiveMix | null = null;
 
+  private skip: ManualSkip | null = null;
+  private readonly gate = new ChangeGate({
+    hold: (videoId, run) => this.hold(videoId, run),
+    holds: () => this.canHold(),
+  });
+  private change: Change | null = null;
+  /** The song change under way is AutoMix's own */
+  private ownSkip = false;
+  /** Encoded songs, so one isn't downloaded again to mix from its middle */
+  private readonly encoded = new Map<string, Uint8Array>();
+  /** There's a next song, but no transition into it can be planned */
+  private endsUnmixed = false;
+
   private timer: number | undefined;
   private stopped = false;
   private lastDebug = 0;
@@ -788,6 +830,8 @@ export class AutoMixEngine {
   /** Read results, so warming up buffers isn't optimised away */
   private warmSink = 0;
   private lastStatus = '';
+  /** For the debug log: what last kept a transition from being planned */
+  private lastReason: AutoMixWaitReason | undefined;
 
   constructor(options: EngineOptions, config: AutoMixPluginConfig) {
     this.api = options.api;
@@ -802,6 +846,25 @@ export class AutoMixEngine {
     const video = this.video;
     video?.addEventListener('seeking', this.onSeeking);
     video?.addEventListener('pause', this.onPause);
+    video?.addEventListener('play', this.onPlay);
+    this.gate.attach();
+    if (video) {
+      this.skip = new ManualSkip({
+        api: this.api,
+        video,
+        active: () => this.config.active,
+        songTime: () => this.songTime(video),
+        songLength: () => this.playingDuration(video) || 0,
+        endsUnmixed: () => this.endsUnmixed,
+        next: () => this.skipToNext(),
+        mix: () =>
+          this.mix && {
+            ownChange: this.mix.switched && !this.mix.sawIncoming,
+            copyPlays: !this.mix.switched || Boolean(this.mix.head),
+          },
+        releaseMix: () => this.releaseForSkip(),
+      });
+    }
     document.addEventListener('pointerdown', this.onUserInput, true);
     document.addEventListener('keydown', this.onUserInput, true);
 
@@ -817,6 +880,15 @@ export class AutoMixEngine {
     }
     this.config = config;
     if (!config.active && this.mix) this.abort();
+    if (!config.active) {
+      this.runChange();
+      this.skip?.turnOff();
+      // Nothing is kept ready while it's off
+      this.tracks.clear();
+      this.ready.clear();
+      this.headless.clear();
+      this.encoded.clear();
+    }
     this.planKey = '';
     this.schedule(0);
   }
@@ -830,6 +902,10 @@ export class AutoMixEngine {
   destroy() {
     this.stopped = true;
     if (this.mix) this.abort();
+    this.runChange();
+    this.gate.detach();
+    this.skip?.destroy();
+    this.skip = null;
     window.clearTimeout(this.timer);
     document.removeEventListener('peard:audio-can-play', this.onAudioCanPlay);
     this.tap?.disconnect();
@@ -846,6 +922,7 @@ export class AutoMixEngine {
     const video = this.video;
     video?.removeEventListener('seeking', this.onSeeking);
     video?.removeEventListener('pause', this.onPause);
+    video?.removeEventListener('play', this.onPlay);
     document.removeEventListener('pointerdown', this.onUserInput, true);
     document.removeEventListener('keydown', this.onUserInput, true);
     this.unsubscribeQueue?.();
@@ -853,6 +930,7 @@ export class AutoMixEngine {
     this.tracks.clear();
     this.ready.clear();
     this.headless.clear();
+    this.encoded.clear();
   }
 
   /* ------------------------------------------------------------------ */
@@ -865,6 +943,7 @@ export class AutoMixEngine {
 
   private readonly onAudioCanPlay = (event: CustomEvent<Compressor>) => {
     this.context = event.detail.audioContext;
+    this.skip?.setSource(this.context, event.detail.audioSource);
     if (this.source !== event.detail.audioSource) {
       this.tap?.disconnect();
       this.tap = null;
@@ -1045,6 +1124,7 @@ export class AutoMixEngine {
   }
 
   private emit(status: AutoMixStatus) {
+    if (status.reason) this.lastReason = status.reason;
     const key = JSON.stringify({
       ...status,
       progress:
@@ -1102,6 +1182,7 @@ export class AutoMixEngine {
             videoId,
             audio.bytes,
             this.context?.sampleRate ?? 48000,
+            audio.partOf,
           );
           // With Apple's analysis too, as the planner will see the song
           const withApple = await this.withAppleAnalysis(track, {
@@ -1132,37 +1213,62 @@ export class AutoMixEngine {
    * Resolves false when there's nothing to mix into yet.
    */
   async mixNow(): Promise<boolean> {
-    const video = this.video;
     const id = this.currentVideoId();
-    const context = this.context;
-    if (!video || !id || !context || this.mix || this.rush) return false;
-    const base = this.ready.get(id);
     const nextId = this.next?.videoId;
-    if (!base || !nextId || !this.ready.has(nextId)) return false;
+    if (!id || this.mix || this.rush || this.change) return false;
+    if (!nextId || !this.ready.has(nextId)) return false;
+    return this.openWindow(id);
+  }
 
-    this.rush = { videoId: id, track: null };
+  /** Gets the playing song ready to be left from where it is (see `rush`) */
+  private async openWindow(id: string): Promise<boolean> {
+    const video = this.video;
+    const context = this.context;
+    if (!video || !context) return false;
+    const known = this.ready.get(id);
+    const base = known && !known.partial ? known : null;
+
+    const rush: AutoMixEngine['rush'] = { videoId: id, track: null };
+    this.rush = rush;
     try {
       // The ending we keep already covers it when we're close to it
-      const firstBeat = base.analysis.end.beats[0] ?? Number.POSITIVE_INFINITY;
+      const firstBeat = base?.analysis.end.beats[0] ?? Number.POSITIVE_INFINITY;
       let track = base;
-      if (this.songTime(video) + MIX_NOW_LEAD < firstBeat) {
-        const audio = await this.fetchAudio(id);
-        if (!audio) throw new Error('no audio for mix now');
-        track = await decodeWindow(
-          base,
-          audio.bytes,
-          context.sampleRate,
-          this.songTime(video),
-          MIX_NOW_SECONDS,
+      if (!track || this.songTime(video) + MIX_NOW_LEAD < firstBeat) {
+        const window = (buffer: AudioBuffer, start: number) =>
+          windowOf(
+            base,
+            id,
+            this.playingDuration(video),
+            buffer,
+            start,
+            Math.max(start, this.songTime(video)),
+            MIX_NOW_SECONDS,
+          );
+        // What the player has buffered usually does, without decoding more
+        const offset = this.timelineOffset(video);
+        const heard = await decodeBuffered(video, context.sampleRate).catch(
+          () => null,
         );
+        const start = heard ? heard.start - offset : 0;
+        if (
+          heard &&
+          start + heard.buffer.duration - this.songTime(video) > WINDOW_MIN_SECONDS
+        ) {
+          track = await window(heard.buffer, start);
+        } else {
+          const bytes = base && this.encoded.get(id);
+          if (!bytes) throw new Error('no audio for mix now');
+          track = await window(await decodeSong(bytes, context.sampleRate), 0);
+        }
       }
-      if (this.rush?.videoId !== id || this.stopped) return false;
+      if (this.rush !== rush || this.stopped) return false;
       this.rush = { videoId: id, track };
       this.planKey = '';
       this.schedule(0);
       return true;
     } catch {
-      if (this.rush?.videoId === id) this.rush = null;
+      if (this.rush === rush) this.rush = null;
       return false;
     }
   }
@@ -1374,15 +1480,17 @@ export class AutoMixEngine {
       this.stages.set(videoId, 'download');
       const audio = await this.fetchAudio(videoId);
       if (!audio || this.stopped) return null;
+      if (!audio.partOf) this.encoded.set(videoId, audio.bytes);
       this.stages.set(videoId, 'analyse');
       const track = await decodeAndAnalyze(
         videoId,
         audio.bytes,
         this.context?.sampleRate ?? 48000,
+        audio.partOf,
       );
       this.stages.set(videoId, 'apple');
       return {
-        ...(await this.withAppleAnalysis(track)),
+        ...(track.partial ? track : await this.withAppleAnalysis(track)),
         quality: audio.quality,
         lowQuality: audio.lowQuality,
       };
@@ -1395,7 +1503,7 @@ export class AutoMixEngine {
           this.ready.set(videoId, track);
           this.failedAt.delete(videoId);
           // Songs AutoMix plays are remembered for Reorder too
-          if (!this.summaries.has(videoId)) {
+          if (!track.partial && !this.summaries.has(videoId)) {
             this.remember(videoId, summarize(track.analysis));
           }
         } else {
@@ -1463,6 +1571,9 @@ export class AutoMixEngine {
         this.ready.delete(id);
       }
     }
+    for (const id of [...this.encoded.keys()]) {
+      if (!keep.includes(id)) this.encoded.delete(id);
+    }
     for (const id of [...this.headless]) {
       if (!this.tracks.has(id)) this.headless.delete(id);
     }
@@ -1504,8 +1615,10 @@ export class AutoMixEngine {
   private tick() {
     if (this.stopped) return;
     try {
+      this.gate.attach();
       if (this.mix) {
         this.tickMix();
+        this.checkChangeDuringMix();
         this.schedule(FAST_TICK_MS);
         return;
       }
@@ -1536,6 +1649,8 @@ export class AutoMixEngine {
   }
 
   private readonly onQueueChanged = () => {
+    // The queue is already on the picked song, the player isn't yet
+    if (this.change) return;
     if (this.mix) {
       // Re-read soon so the song after the incoming one gets prefetched
       this.lastQueueRead = 0;
@@ -1553,6 +1668,10 @@ export class AutoMixEngine {
   };
 
   private refreshQueue(force = false) {
+    if (this.change?.videoId) {
+      this.aimAt(this.change.videoId);
+      return;
+    }
     if (!force && Date.now() - this.lastQueueRead < QUEUE_REFRESH_MS) return;
     this.lastQueueRead = Date.now();
 
@@ -1573,6 +1692,20 @@ export class AutoMixEngine {
     this.sameAlbum = Boolean(
       queue?.current?.albumId && queue.current.albumId === queue.next?.albumId,
     );
+  }
+
+  /** The song the user picked is next, wherever it is in the queue */
+  private aimAt(videoId: string) {
+    const picked = readQueue(videoId)?.current;
+    if (picked?.videoId === videoId) {
+      this.next = picked;
+      this.songInfo.set(videoId, { title: picked.title, artist: picked.artist });
+    } else if (this.next?.videoId !== videoId) {
+      this.next = { videoId, title: '', artist: '' };
+    }
+    this.afterNext = null;
+    this.repeatOne = false;
+    this.sameAlbum = false;
   }
 
   private mismatchSince: number | null = null;
@@ -1625,6 +1758,7 @@ export class AutoMixEngine {
   private tickIdle(): number {
     // Set again below while a transition is close
     this.mixSoon = false;
+    this.endsUnmixed = false;
     const video = this.video;
     const id = this.currentVideoId();
 
@@ -1656,6 +1790,11 @@ export class AutoMixEngine {
 
     this.watchQueue();
 
+    if (this.change) {
+      const delay = this.tickChange(this.change, video, id);
+      if (delay !== null) return delay;
+    }
+
     const nextId = this.next?.videoId;
     const afterNextId = this.afterNext?.videoId;
     this.pruneTracks([id, nextId, afterNextId]);
@@ -1664,7 +1803,7 @@ export class AutoMixEngine {
     const blocked: AutoMixWaitReason | null =
       !nextId || nextId === id
         ? 'no-next'
-        : this.repeatOne || video.loop
+        : (this.repeatOne || video.loop) && !this.change
           ? 'repeat-one'
           : this.config.respectAlbums && this.sameAlbum && !this.rush
             ? 'same-album'
@@ -1675,6 +1814,7 @@ export class AutoMixEngine {
       return IDLE_TICK_MS;
     }
 
+    this.endsUnmixed = true;
     this.ensureTrack(id);
     this.needHead(nextId);
     this.ensureTrack(nextId);
@@ -1684,7 +1824,25 @@ export class AutoMixEngine {
       this.rush = null;
     }
     const rushed = this.rush?.track ?? null;
-    const from = rushed ?? this.ready.get(id);
+    if (this.change && (!rushed || !this.ready.has(nextId))) {
+      // Once the picked song is known, the playing one is taken from where
+      // it is; that can fail while the player hasn't buffered enough
+      if (this.ready.has(nextId) && !this.rush) {
+        this.openWindow(id).catch(console.error);
+      }
+      this.emit({
+        phase: 'analyzing',
+        steps: this.stepsFor(id, nextId),
+        chosen: this.next?.title,
+      });
+      return IDLE_TICK_MS;
+    }
+    const known = this.ready.get(id);
+    if (!rushed && known?.partial) {
+      this.emit({ phase: 'waiting', reason: 'no-room' });
+      return IDLE_TICK_MS;
+    }
+    const from = rushed ?? known;
     if (!from) {
       this.emit(
         this.tracks.has(id)
@@ -1719,6 +1877,7 @@ export class AutoMixEngine {
     // element's duration wobbles while it seeks / re-buffers, so ask the
     // player first and only believe a mismatch that lasts
     if (this.isOtherVersion(video, from)) {
+      if (this.change) this.change.simple = true;
       this.emit({ phase: 'waiting', reason: 'version-mismatch' });
       return IDLE_TICK_MS;
     }
@@ -1792,12 +1951,15 @@ export class AutoMixEngine {
 
     const plan = this.plan;
     if (!plan) {
+      if (this.change) this.change.simple = true;
       this.emit({ phase: 'waiting', reason: 'no-room' });
       return IDLE_TICK_MS;
     }
+    this.endsUnmixed = false;
 
     this.emit({
       phase: 'ready',
+      chosen: this.change ? this.next?.title : undefined,
       plan: plan.style === 'cut' ? { ...plan, cutEnding: this.cutEnding(plan) } : plan,
       seekBy:
         plan.mixOut - prerollFor(plan) - SEEK_MARGIN + this.timelineOffset(video),
@@ -1835,6 +1997,159 @@ export class AutoMixEngine {
 
     return remaining < 1.5 ? FAST_TICK_MS : IDLE_TICK_MS;
   }
+
+  /* ------------------------------------------------------------------ */
+  /* Song changes by the user                                            */
+  /* ------------------------------------------------------------------ */
+
+  private secondsLeft(video: HTMLVideoElement) {
+    return this.playingDuration(video) - this.songTime(video);
+  }
+
+  /** There's a song playing to mix out of */
+  private canHold() {
+    const video = this.video;
+    if (!video || this.ownSkip || this.stopped || !this.config.active) {
+      return false;
+    }
+    // Our own song change, on its way for a mix
+    if (this.mix?.switched && !this.mix.sawIncoming) return false;
+    return (
+      !video.paused &&
+      !video.ended &&
+      !video.muted &&
+      video.readyState >= 3 &&
+      this.context?.state === 'running' &&
+      !document.querySelector('#movie_player.ad-showing') &&
+      (this.mix !== null || this.secondsLeft(video) > FADE_ROOM_SECONDS)
+    );
+  }
+
+  /** The user changes the song: keep it for when a transition is ready */
+  private hold(videoId: string | null, run: () => void) {
+    const video = this.video;
+    if (!video || !this.canHold()) {
+      // Whatever was waiting is overruled by what happens now
+      if (!this.ownSkip) this.dropChange();
+      return false;
+    }
+    const playing = this.currentVideoId();
+    if (videoId === playing || videoId === null) {
+      if (this.change?.videoId) {
+        if (videoId) this.dropChange(); // back to the song that's still playing
+        else this.change.simple = true; // "previous": don't wait any longer
+        return true;
+      }
+      if (this.mix) return false;
+    }
+    this.dropChange();
+    this.change = {
+      videoId: videoId === playing ? null : videoId,
+      run,
+      since: performance.now(),
+      duringMix: this.mix !== null,
+      simple:
+        videoId === null ||
+        videoId === playing ||
+        this.secondsLeft(video) < CHANGE_ROOM_SECONDS,
+      retried: new Set(),
+    };
+    this.skip?.prepare(true);
+    if (this.debugEnabled()) console.log('[AutoMix debug] change held', videoId);
+    this.schedule(0);
+    return true;
+  }
+
+  private dropChange() {
+    if (!this.change) return;
+    this.change = null;
+    this.rush = null;
+    this.plan = null;
+    this.planKey = '';
+    this.lastQueueRead = 0;
+    this.skip?.prepare(false);
+  }
+
+  /** Lets the player change the song, now */
+  private runChange() {
+    const { change } = this;
+    if (!change) return;
+    if (this.debugEnabled()) {
+      console.log(
+        '[AutoMix debug] change run',
+        change.videoId,
+        `after ${(performance.now() - change.since).toFixed(0)} ms`,
+        this.mix?.change === change ? 'for a mix' : 'as a fade',
+        JSON.stringify({
+          reason: this.lastReason,
+          tracks: [...this.tracks.keys()].join(),
+          failed: [...this.failedAt.keys()].join(),
+          prepared: this.skip?.prepared,
+        }),
+      );
+    }
+    change.run();
+    this.dropChange();
+  }
+
+  /** Null when there's still a transition to get ready, as for mix now */
+  private tickChange(change: Change, video: HTMLVideoElement, id: string) {
+    // Paused meanwhile: it comes as soon as the user plays again
+    if (video.paused) return IDLE_TICK_MS;
+    const { videoId } = change;
+    const waited = performance.now() - change.since;
+    if (videoId) {
+      for (const song of [id, videoId]) {
+        if (this.failedAt.has(song) && !change.retried.has(song)) {
+          change.retried.add(song);
+          this.failedAt.delete(song);
+        }
+        this.ensureTrack(song);
+      }
+      // The playing song's own analysis helps, but isn't needed
+      const failed = !this.tracks.has(videoId);
+      const timeout = change.duringMix
+        ? CHANGE_AFTER_MIX_TIMEOUT_MS
+        : CHANGE_TIMEOUT_MS;
+      const starting =
+        this.rush?.track &&
+        this.plan &&
+        this.plan.mixOut - prerollFor(this.plan) - this.songTime(video) < 4;
+      if (
+        failed ||
+        (waited > timeout && !starting) ||
+        waited > timeout + 5000 ||
+        this.secondsLeft(video) < CHANGE_ROOM_SECONDS / 2 ||
+        Math.abs(video.playbackRate - 1) > 0.01
+      ) {
+        change.simple = true;
+      }
+    }
+    if (!change.simple) return null;
+    this.emit({
+      phase: 'analyzing',
+      chosen: videoId ? this.next?.title : undefined,
+    });
+    if (this.skip?.prepared || waited > FADE_READY_MS) this.runChange();
+    return FAST_TICK_MS;
+  }
+
+  /** A transition that doesn't end mustn't keep the picked song waiting */
+  private checkChangeDuringMix() {
+    const { change, mix } = this;
+    if (
+      change &&
+      mix &&
+      mix.change !== change &&
+      performance.now() - change.since > CHANGE_AFTER_MIX_TIMEOUT_MS
+    ) {
+      this.runChange();
+    }
+  }
+
+  private readonly onPlay = () => {
+    if (this.change && !this.mix) this.runChange();
+  };
 
   /* ------------------------------------------------------------------ */
   /* The mix                                                             */
@@ -2649,6 +2964,7 @@ export class AutoMixEngine {
       return;
     }
 
+    this.skip?.beforeMix();
     const baseVolume = video.volume;
     const chain = this.buildOutgoing(context, from, timed);
     chain.master.gain.value = video.muted ? 0 : baseVolume;
@@ -2810,6 +3126,7 @@ export class AutoMixEngine {
 
     const mix: ActiveMix = {
       plan: dressed,
+      change: this.change,
       fromId: from.videoId,
       toId: next.videoId,
       fromTitle: this.currentTitle,
@@ -2903,8 +3220,14 @@ export class AutoMixEngine {
     // The player moves on to the next song while we keep the old one playing
     this.at(startAt + 0.2, () => {
       if (!this.mix) return;
+      if (this.change !== mix.change) {
+        // Another song was picked just now: get that one ready instead
+        this.abort();
+        return;
+      }
       this.mix.switched = true;
-      this.skipToNext();
+      if (mix.change) this.runChange();
+      else this.skipToNext();
     });
 
     this.emitMix();
@@ -2924,8 +3247,13 @@ export class AutoMixEngine {
     const button = document.querySelector<HTMLElement>(
       'ytmusic-player-bar .next-button',
     );
-    if (button) button.click();
-    else this.api.nextVideo();
+    this.ownSkip = true;
+    try {
+      if (button) button.click();
+      else this.api.nextVideo();
+    } finally {
+      this.ownSkip = false;
+    }
   }
 
   private sliderVolume() {
@@ -2970,12 +3298,6 @@ export class AutoMixEngine {
     });
   }
 
-  private releaseVolume(mix: ActiveMix) {
-    const video = this.video;
-    if (!video) return;
-    Reflect.deleteProperty(video, 'volume');
-    setRealVolume(video, mix.baseVolume);
-  }
 
   private setRate(rate: number) {
     const mix = this.mix;
@@ -3039,7 +3361,7 @@ export class AutoMixEngine {
     if (event instanceof KeyboardEvent) {
       if (
         target?.closest('input, textarea, [contenteditable="true"]') ||
-        !SEEK_AND_SKIP_KEYS.has(event.key)
+        !SEEK_KEYS.has(event.key)
       ) {
         return;
       }
@@ -3047,12 +3369,40 @@ export class AutoMixEngine {
       return;
     }
 
-    if (target?.closest(SEEK_AND_SKIP_CONTROLS)) this.cancel();
+    if (target?.closest(SEEK_CONTROL)) this.cancel();
   };
 
   private cancel() {
     if (!this.mix) return;
     this.abort();
+  }
+
+  /** The song was changed under the mix: let what's heard fade out */
+  private songChanged() {
+    this.skip?.follow();
+    this.releaseForSkip();
+  }
+
+  /**
+   * The user changes the song during a mix: our copies fade out slowly while
+   * the player, silent if it wasn't heard yet, brings the new song in
+   */
+  private releaseForSkip() {
+    const mix = this.mix;
+    const context = this.context;
+    if (!mix || !context) return;
+    const copyPlays = context.currentTime >= mix.startAt;
+    const heard = !copyPlays ? 1 : mix.head ? 0 : mix.level;
+    // Three songs at once is a mess: hurry the one that's on its way out
+    const newSongHeard = Math.max(heard, mix.head?.gain.gain.value ?? 0) > 0.5;
+    const kill = this.cleanup(
+      mix,
+      copyPlays && newSongHeard ? 2 : SKIP_OUT_SECONDS,
+      SKIP_OUT_SECONDS,
+    );
+    this.skip?.addTail(kill, SKIP_OUT_SECONDS);
+    this.skip?.takeBack(mix.baseVolume, heard);
+    this.leaveMix(IDLE_TICK_MS);
   }
 
   /**
@@ -3148,7 +3498,7 @@ export class AutoMixEngine {
       // Changed the song before we even skipped: the mix is off
       const id = this.currentVideoId();
       if (id && id !== mix.fromId) {
-        this.cancel();
+        this.songChanged();
         return;
       }
       // Our copy is playing: keep the player itself silent
@@ -3175,7 +3525,7 @@ export class AutoMixEngine {
         this.fallBackToFade(mix, now);
       } else {
         // The user (or a media key) changed the song: step aside
-        this.cancel();
+        this.songChanged();
         return;
       }
     }
@@ -3479,33 +3829,43 @@ export class AutoMixEngine {
     });
   }
 
-  private cleanup(mix: ActiveMix, fadeSeconds: number) {
+  /**
+   * Fades our copies out and takes the mix's audio graph down. Returns a way
+   * to have them gone sooner
+   */
+  private cleanup(mix: ActiveMix, fadeSeconds: number, headSeconds = fadeSeconds) {
     const context = this.context;
     for (const timer of mix.timers) window.clearTimeout(timer);
     mix.timers = [];
-    this.releaseVolume(mix);
-    if (!context) return;
+    if (!context) return () => {};
 
-    const now = context.currentTime;
-    this.stopCancelling(mix, now);
+    this.stopCancelling(mix, context.currentTime);
     mix.outAdvance = undefined;
-    mix.outStretch?.stop(now + fadeSeconds).catch(() => {});
-    mix.chain.dry.gain.cancelScheduledValues(now);
-    mix.chain.dry.gain.setTargetAtTime(0, now, fadeSeconds / 4);
-    try {
-      mix.chain.source.stop(now + fadeSeconds);
-    } catch {
-      // Already stopped
-    }
-    if (mix.head) {
-      mix.head.gain.gain.cancelScheduledValues(now);
-      mix.head.gain.gain.setTargetAtTime(0, now, fadeSeconds / 4);
+    const { head } = mix;
+    const fade = (
+      gain: AudioParam,
+      source: { stop: (when: number) => unknown },
+      seconds: number,
+    ) => {
+      const now = context.currentTime;
+      const value = gain.value;
+      gain.cancelScheduledValues(now);
+      gain.setValueAtTime(value, now);
+      gain.linearRampToValueAtTime(0, now + seconds);
       try {
-        mix.head.source.stop(now + fadeSeconds);
+        source.stop(now + seconds + 0.02);
       } catch {
         // Already stopped
       }
-    }
+    };
+    const fadeCopies = (outSeconds: number, inSeconds: number) => {
+      fade(mix.chain.dry.gain, mix.chain.source, outSeconds);
+      mix.outStretch
+        ?.stop(context.currentTime + outSeconds + 0.02)
+        .catch(() => {});
+      if (head) fade(head.gain.gain, head.source, inSeconds);
+    };
+    fadeCopies(fadeSeconds, headSeconds);
     // Let echo tails and any ending ring out before tearing the graph down
     window.setTimeout(
       () => {
@@ -3533,8 +3893,9 @@ export class AutoMixEngine {
           this.stretchOut?.dropBuffers().catch(() => {});
         }
       },
-      (fadeSeconds + 6) * 1000,
+      (Math.max(fadeSeconds, headSeconds) + 6) * 1000,
     );
+    return (seconds: number) => fadeCopies(seconds, seconds);
   }
 
   /** Let the player be heard again (it's fading back in on its own) */
@@ -3552,27 +3913,28 @@ export class AutoMixEngine {
     }
   }
 
-  private finish() {
-    const mix = this.mix;
-    if (!mix) return;
-    this.cleanup(mix, 0.2);
+  private leaveMix(delay: number) {
     this.restoreRate();
     this.mix = null;
     this.plan = null;
     this.planKey = '';
     this.currentId = null;
-    this.schedule(0);
+    this.schedule(delay);
+  }
+
+  private finish() {
+    const mix = this.mix;
+    if (!mix) return;
+    this.cleanup(mix, 0.2);
+    this.skip?.takeBack(mix.baseVolume, 1);
+    this.leaveMix(0);
   }
 
   private abort() {
     const mix = this.mix;
     if (!mix) return;
     this.cleanup(mix, 0.3);
-    this.restoreRate();
-    this.mix = null;
-    this.plan = null;
-    this.planKey = '';
-    this.currentId = null;
-    this.schedule(IDLE_TICK_MS);
+    this.skip?.takeBack(mix.baseVolume, mix.head ? 0 : mix.level, 300);
+    this.leaveMix(IDLE_TICK_MS);
   }
 }

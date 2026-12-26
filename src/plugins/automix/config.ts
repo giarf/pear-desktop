@@ -50,7 +50,7 @@ export type AutoMixPluginConfig = {
 };
 
 export const defaultConfig: AutoMixPluginConfig = {
-  enabled: false,
+  enabled: true,
   active: true,
   transition: 'auto',
   blendBeats: 0,

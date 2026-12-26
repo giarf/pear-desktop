@@ -1,4 +1,5 @@
 import {
+  emptySection,
   analyzeTrack,
   analyzeWindow,
   type TrackAnalysis,
@@ -25,6 +26,8 @@ export interface AnalyzedTrack {
   loudness: Float32Array;
   /** Stream AutoMix's copy was decoded from, e.g. "opus 160 kbps" */
   quality?: string;
+  /** Only the start was analysed: good to mix into, not out of */
+  partial?: boolean;
   /** The copy is noticeably worse than what the player streams */
   lowQuality?: boolean;
 }
@@ -143,6 +146,8 @@ export const decodeAndAnalyze = async (
   videoId: string,
   bytes: Uint8Array,
   sampleRate: number,
+  /** The song's length, when `bytes` is only its start */
+  partOf?: number,
 ): Promise<AnalyzedTrack> => {
   const decoder = new OfflineAudioContext(2, 1, sampleRate);
   // decodeAudioData detaches its input, so hand it a private copy
@@ -156,34 +161,89 @@ export const decodeAndAnalyze = async (
     }));
   const analysis = analyzeTrack(bands);
   const loudness = loudnessCurve(bands.full, bands.sampleRate);
+  if (partOf) {
+    return {
+      videoId,
+      loudness,
+      ...ends,
+      partial: true,
+      analysis: {
+        ...analysis,
+        duration: partOf,
+        trailingSilenceStart: partOf,
+        outroStart: partOf,
+        decayPoint: partOf,
+        end: emptySection,
+      },
+    };
+  }
   return { videoId, analysis, loudness, ...ends };
+};
+
+/** The whole song, to take a window from (see windowOf) */
+export const decodeSong = (bytes: Uint8Array, sampleRate: number) =>
+  new OfflineAudioContext(2, 1, sampleRate).decodeAudioData(
+    bytes.slice().buffer,
+  );
+
+/** What's known of a song too long to be analysed as a whole */
+const unknownSong = (videoId: string, duration: number): AnalyzedTrack => {
+  const empty = new AudioBuffer({ length: 1, sampleRate: 48000 });
+  return {
+    videoId,
+    tail: empty,
+    tailStart: 0,
+    head: empty,
+    loudness: new Float32Array(0),
+    analysis: {
+      duration,
+      bpm: 0,
+      beatPeriod: 0,
+      tempoConfidence: 0,
+      beats: [],
+      downbeats: [],
+      leadingSilenceEnd: 0,
+      trailingSilenceStart: duration,
+      introEnd: 0,
+      outroStart: duration,
+      decayPoint: duration,
+      bodyLoudness: -20,
+      start: emptySection,
+      end: emptySection,
+    },
+  };
 };
 
 /**
  * The playing song from `from` on, for a transition started by hand in the
- * middle of it: decoded again, with `seconds` of it as the part AutoMix plays
- * out and its beat grid as the "end" a transition is planned on. Apple Music's
- * song-wide marks (phrases, vocals, genre) carry over as they are.
+ * middle of it: `seconds` of it are the part AutoMix plays out, and its beat
+ * grid the "end" a transition is planned on. Apple Music's song-wide marks
+ * (phrases, vocals, genre) carry over as they are. `buffer` starts at song
+ * time `bufferStart`; without `known`, the window is all there is to go by.
  */
-export const decodeWindow = async (
-  track: AnalyzedTrack,
-  bytes: Uint8Array,
-  sampleRate: number,
+export const windowOf = async (
+  known: AnalyzedTrack | null,
+  videoId: string,
+  duration: number,
+  buffer: AudioBuffer,
+  bufferStart: number,
   from: number,
   seconds: number,
 ): Promise<AnalyzedTrack> => {
-  const decoder = new OfflineAudioContext(2, 1, sampleRate);
-  const buffer = await decoder.decodeAudioData(bytes.slice().buffer);
-  const to = Math.min(buffer.duration, from + seconds);
+  const to = Math.min(bufferStart + buffer.duration, from + seconds);
   const part = slice(
     buffer,
-    Math.round(from * buffer.sampleRate),
-    Math.round(to * buffer.sampleRate),
+    Math.round((from - bufferStart) * buffer.sampleRate),
+    Math.min(buffer.length, Math.round((to - bufferStart) * buffer.sampleRate)),
   );
-  const section = analyzeWindow(await renderBands(part), from);
+  const track = known ?? unknownSong(videoId, duration);
+  const bands = await renderBands(part);
+  const section = analyzeWindow(bands, from);
   // The whole song's grid and key are steadier than a short stretch's own
   // (which can lock onto the wrong tempo); the stretch adds how tonal it is
-  const { analysis } = track;
+  const analysis = known
+    ? track.analysis
+    : { ...track.analysis, bodyLoudness: analyzeTrack(bands).bodyLoudness };
   const inWindow = (time: number) => time >= from && time <= to;
   const beats = analysis.beats.filter(inWindow);
   const end =

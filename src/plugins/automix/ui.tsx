@@ -270,6 +270,8 @@ const Pill = (props: PillProps) => {
   const phase = () => props.status().phase;
 
   const label = () => {
+    const { chosen } = props.status();
+    if (chosen) return t('plugins.automix.ui.chosen', { title: chosen });
     switch (phase()) {
       case 'inactive':
         return t('plugins.automix.ui.off');
@@ -308,10 +310,15 @@ const Pill = (props: PillProps) => {
       <Show fallback={<AutoMixIcon />} when={phase() === 'mixing'}>
         <MixBars />
       </Show>
-      <span class="automix-label">{label()}</span>
+      <span
+        class="automix-label"
+        classList={{ 'automix-label-chosen': Boolean(props.status().chosen) }}
+      >
+        {label()}
+      </span>
       {/* The hover card is aria-hidden, so announce phase changes here */}
       <span aria-live="polite" class="automix-sr-only">
-        {hint().heading}
+        {props.status().chosen ? label() : hint().heading}
       </span>
     </button>
   );

@@ -11,6 +11,7 @@ import {
 } from './constants';
 import { AutoMixEngine, type AutoMixStatus } from './engine';
 import { reorderQueue } from './reorder';
+import { watchPlayer } from './shadow';
 import { mountUi } from './ui';
 
 import type { RendererContext } from '@/types/contexts';
@@ -72,6 +73,7 @@ const followArtworkColor = (api: MusicPlayer) => {
 
 export const renderer = {
   async start({ getConfig }: RendererContext<AutoMixPluginConfig>) {
+    watchPlayer();
     setConfig(await getConfig());
   },
 

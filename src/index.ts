@@ -490,7 +490,8 @@ async function createMainWindow() {
   });
 
   win.once('ready-to-show', () => {
-    if (config.get('options.appVisible')) {
+    // A config file without it hides nothing
+    if (config.get('options.appVisible') !== false) {
       win.show();
     }
   });
@@ -811,7 +812,13 @@ app.whenReady().then(async () => {
     openAtLogin: config.get('options.startAtLogin'),
   });
 
-  if (!is.dev() && config.get('options.autoUpdates')) {
+  // Local AutoMix build: never offer the official release as an update
+  const updatesSupported = false;
+  if (
+    updatesSupported &&
+    !is.dev() &&
+    config.get('options.autoUpdates')
+  ) {
     const updateTimeout = setTimeout(() => {
       electronUpdater.autoUpdater.checkForUpdatesAndNotify();
       clearTimeout(updateTimeout);
@@ -872,7 +879,7 @@ app.whenReady().then(async () => {
   }
 
   // Optimized for Mac OS X
-  if (is.macOS() && !config.get('options.appVisible')) {
+  if (is.macOS() && config.get('options.appVisible') === false) {
     app.dock?.hide();
   }
 

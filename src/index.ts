@@ -130,14 +130,11 @@ if (is.linux()) {
   }
 
   // Overrides WM_CLASS for X11 to correspond to icon filename
-  app.setName(
-    'com.github.th-ch.\u0079\u006f\u0075\u0074\u0075\u0062\u0065\u002d\u006d\u0075\u0073\u0069\u0063',
-  );
+  // Local crossfade build: must differ from the other local builds, or the
+  // desktop shows this window under their launcher and opens them instead
+  app.setName('youtube-music-crossfade');
   // for wayland
-  app.commandLine.appendSwitch(
-    'class',
-    'com.github.th-ch.\u0079\u006f\u0075\u0074\u0075\u0062\u0065\u002d\u006d\u0075\u0073\u0069\u0063',
-  );
+  app.commandLine.appendSwitch('class', 'youtube-music-crossfade');
 }
 
 if (disableHardwareAcceleration) {
@@ -811,7 +808,13 @@ app.whenReady().then(async () => {
     openAtLogin: config.get('options.startAtLogin'),
   });
 
-  if (!is.dev() && config.get('options.autoUpdates')) {
+  // Local crossfade build: never offer the official release as an update
+  const updatesSupported = false;
+  if (
+    updatesSupported &&
+    !is.dev() &&
+    config.get('options.autoUpdates')
+  ) {
     const updateTimeout = setTimeout(() => {
       electronUpdater.autoUpdater.checkForUpdatesAndNotify();
       clearTimeout(updateTimeout);

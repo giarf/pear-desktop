@@ -455,6 +455,12 @@ export default createPlugin<
         transitionAudio?.pause();
         // A fade-out cannot resume in place; drop it
         for (const audio of fadingOut) unload(audio);
+        // Stay silent until `play` fades in: it fires after sound can start
+        if (!handedOver) {
+          videoFader?.stop();
+          videoFader = undefined;
+          videoGain.volume = 0;
+        }
       });
 
       video.addEventListener('play', () => {
